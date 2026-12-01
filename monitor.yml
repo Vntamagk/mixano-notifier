@@ -1,0 +1,54 @@
+name: Έλεγχος ελεύθερων περιστατικών
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"      # κάθε 5 λεπτά (το GitHub μπορεί να καθυστερεί λίγο)
+  workflow_dispatch:
+    inputs:
+      debug:
+        description: "Debug: τύπωσε τις γραμμές που διαβάστηκαν + στιγμιότυπο οθόνης"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mixano-monitor
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Εγκατάσταση
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Έλεγχος
+        env:
+          MIXANO_USER: ${{ secrets.MIXANO_USER }}
+          MIXANO_PASS: ${{ secrets.MIXANO_PASS }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          CASES_URL: ${{ vars.CASES_URL }}
+          NOTIFY_DETAILS: ${{ vars.NOTIFY_DETAILS }}
+          DEBUG: ${{ inputs.debug && '1' || '0' }}
+        run: python monitor.py
+
+      - name: Αποθήκευση κατάστασης
+        if: always()
+        run: |
+          git config user.name  "mixano-bot"
+          git config user.email "mixano-bot@users.noreply.github.com"
+          [ -f state.json ] || exit 0
+          git add state.json
+          git diff --cached --quiet || (git commit -m "update state" && git push)
