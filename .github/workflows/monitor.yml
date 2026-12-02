@@ -39,7 +39,7 @@ jobs:
           MIXANO_USER: ${{ secrets.MIXANO_USER }}
           MIXANO_PASS: ${{ secrets.MIXANO_PASS }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          CASES_URL: ${{ vars.CASES_URL }}
+          CATEGORIES: ${{ vars.CATEGORIES }}
           NOTIFY_DETAILS: ${{ vars.NOTIFY_DETAILS }}
           DEBUG: ${{ inputs.debug && '1' || '0' }}
         run: python monitor.py
