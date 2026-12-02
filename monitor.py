@@ -7,8 +7,9 @@
   MIXANO_PASS      συνθηματικό                        (υποχρεωτικό)
   NTFY_TOPIC       μυστικό όνομα καναλιού ntfy        (υποχρεωτικό)
   NTFY_SERVER      προαιρετικό, default https://ntfy.sh
-  CASES_URL        προαιρετικό: απευθείας URL της σελίδας "ελεύθερα"
-                   (αν το βάλεις, παρακάμπτεται η πλοήγηση στα μενού)
+  CATEGORIES       ποιες κατηγορίες να παρακολουθεί, default "4" (Ελεύθερα).
+                   π.χ. "4,5" = Ελεύθερα + Ελεύθερα-Ουλίτιδες
+                   (1 Τέταρτο, 2 Συνολική, 3 ASA, 4 Ελεύθερα, 5 Ελ.-Ουλίτιδες, 6 Μεμ. Ολικές)
   NOTIFY_DETAILS   "1" = η ειδοποίηση περιέχει το κείμενο της γραμμής
                    του πίνακα. Default "0" = μόνο πλήθος νέων περιστατικών
                    (για να μη φεύγουν στοιχεία ασθενών σε τρίτο server).
@@ -32,7 +33,6 @@ USER = os.environ.get("MIXANO_USER", "")
 PASS = os.environ.get("MIXANO_PASS", "")
 NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
-CASES_URL = os.environ.get("CASES_URL", "").strip()
 NOTIFY_DETAILS = os.environ.get("NOTIFY_DETAILS", "0") == "1"
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
 DEBUG_DIR = Path(os.environ.get("DEBUG_DIR", "debug"))
@@ -60,8 +60,14 @@ def notify(title: str, message: str, tags: str = "tooth", priority: str = "high"
         method="POST",
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=20) as r:
-        print(f"[notify] {r.status} {title}")
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                print(f"[notify] {r.status} {title}")
+                return
+        except Exception as e:  # noqa: BLE001
+            print(f"[notify] αποτυχία ({attempt + 1}/3): {e}")
+            time.sleep(3)
 
 
 # ---------------------------------------------------------------- helpers
@@ -141,50 +147,76 @@ def login(page) -> None:
         raise RuntimeError("Η σύνδεση απέτυχε (η φόρμα κωδικού είναι ακόμα εκεί) – λάθος στοιχεία;")
 
 
-# ---------------------------------------------------------------- navigate
-def open_free_cases(page) -> None:
-    if CASES_URL:
-        page.goto(CASES_URL, wait_until="networkidle", timeout=45000)
-        return
-    if not click_text(page, r"επιλογ[ήη]\s+περιστατικ"):
-        # ίσως είμαστε σε άλλη σελίδα: πήγαινε στο προφίλ και ξαναδοκίμασε
-        page.goto(f"{BASE}/user/myprofile.php", wait_until="networkidle", timeout=45000)
-        if not click_text(page, r"επιλογ[ήη]\s+περιστατικ"):
-            raise RuntimeError("Δεν βρέθηκε το μενού 'Επιλογή περιστατικών'")
-    if not click_text(page, r"ελε[υύ]θερ"):
-        raise RuntimeError("Δεν βρέθηκε η καρτέλα 'Ελεύθερα'")
+# ---------------------------------------------------------------- cases
+# Η σελίδα "Ελεύθερα" (web_istorika.php?case=4) δείχνει ΕΝΑ περιστατικό τη φορά:
+#   "Προβάλλεται το 1o από τα N περιστατικά."
+#   <h3>Σχέδιο θεραπείας ασθενή με κωδικό διανομής 47996</h3>
+#   <div><b>Σημειώσεις περιστατικού : </b> ...</div>
+#   <table> Δόντι | Θεραπεία | Σημειώσεις </table>
+# και βελάκι "next" (img alt=next) για το επόμενο.
+CATEGORIES = [c.strip() for c in (os.environ.get("CATEGORIES") or "4").split(",") if c.strip()]
+CATEGORY_NAMES = {"1": "Τέταρτο", "2": "Συνολική Αντιμετώπιση", "3": "ASA", "4": "Ελεύθερα",
+                  "5": "Ελεύθερα - Ουλίτιδες", "6": "Μεμονωμένες Ολικές"}
 
-
-# ---------------------------------------------------------------- parse
-def extract_cases(page) -> list[str]:
-    """Επιστρέφει το κείμενο κάθε γραμμής δεδομένων όλων των πινάκων της σελίδας."""
-    rows = page.evaluate(
-        """() => {
-            const out = [];
-            for (const tr of document.querySelectorAll('table tr')) {
-                if (tr.querySelector('table')) continue;          // εξωτερικοί πίνακες layout
-                const cells = [...tr.querySelectorAll('td')];
-                if (cells.length < 2) continue;                    // headers / κενές
-                const txt = cells.map(c => c.innerText.replace(/\\s+/g,' ').trim())
-                                 .filter(Boolean).join(' | ');
-                if (txt) out.push(txt);
+READ_CASE_JS = r"""() => {
+    const c = document.querySelector('#content') || document.body;
+    const txt = c.innerText || '';
+    const total = (txt.match(/από τα\s+(\d+)\s+περιστατικ/) || [])[1];
+    const h3 = [...c.querySelectorAll('h3')].find(h => /κωδικό διανομής/i.test(h.innerText));
+    if (!h3) return {total: total ? +total : 0, code: null};
+    const code = (h3.innerText.match(/(\d+)\s*$/) || [])[1] || h3.innerText.trim();
+    let notes = '', rows = [];
+    for (let el = h3.nextElementSibling; el && el.tagName !== 'H3'; el = el.nextElementSibling) {
+        if (!notes && /Σημειώσεις περιστατικού/i.test(el.innerText || ''))
+            notes = el.innerText.replace(/Σημειώσεις περιστατικού\s*:?/i, '').replace(/\s+/g, ' ').trim();
+        if (el.tagName === 'TABLE' && !rows.length) {
+            for (const tr of el.querySelectorAll('tr')) {
+                const tds = [...tr.querySelectorAll('td')].map(td => td.innerText.replace(/\s+/g, ' ').trim());
+                if (tds.length) rows.push(tds);
             }
-            return out;
-        }"""
-    )
-    rows = [norm(r) for r in rows if norm(r)]
-    # Αν η 1η στήλη είναι απλή αρίθμηση 1..N, την αφαιρούμε: αλλιώς όταν
-    # φεύγει ένα περιστατικό "αλλάζουν" όλα τα επόμενα.
-    firsts = [r.split(" | ", 1)[0] for r in rows]
-    if rows and all(f.isdigit() for f in firsts):
-        nums = [int(f) for f in firsts]
-        if nums == list(range(nums[0], nums[0] + len(nums))) and nums[0] in (0, 1):
-            rows = [r.split(" | ", 1)[1] if " | " in r else r for r in rows]
-    return rows
+        }
+    }
+    const next = [...c.querySelectorAll('a')].find(a => a.querySelector('img[alt=next][src*="front"]'));
+    const nextHref = next && next.getAttribute('href') !== '#' ? next.href : null;
+    return {total: total ? +total : 0, code, notes, rows, nextHref, url: location.href};
+}"""
 
 
-def h(s: str) -> str:
-    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
+def read_category(page, cat: str) -> list[dict]:
+    url = f"{BASE}/foitites/web_istorika.php?case={cat}"
+    page.goto(url, wait_until="networkidle", timeout=45000)
+    if visible(page.locator("input[type=password]")):
+        raise RuntimeError("Η συνεδρία έληξε / δεν είμαστε συνδεδεμένοι")
+    cases, seen_codes = [], set()
+    info = page.evaluate(READ_CASE_JS)
+    total = info.get("total", 0)
+    for _ in range(max(total, 1) + 2):  # όριο ασφαλείας
+        if not info.get("code") or info["code"] in seen_codes:
+            break
+        seen_codes.add(info["code"])
+        info["category"] = cat
+        cases.append(info)
+        if not info.get("nextHref") or len(cases) >= total:
+            break
+        page.goto(info["nextHref"], wait_until="networkidle", timeout=45000)
+        info = page.evaluate(READ_CASE_JS)
+    if total and len(cases) < total:
+        print(f"[warn] κατηγορία {cat}: διαβάστηκαν {len(cases)} από {total}")
+    return cases, total
+
+
+def format_case(c: dict) -> str:
+    lines = [f"Ασθενής {c['code']}" + (f" ({CATEGORY_NAMES.get(c['category'], c['category'])})"
+                                       if len(CATEGORIES) > 1 else "")]
+    if c.get("notes"):
+        lines.append(f"Σημ.: {c['notes']}")
+    for r in c.get("rows", []):
+        r = [x for x in r if x]
+        if len(r) >= 2 and r[1].strip().upper() == "ΕΞΕΤΑΣΤΗΣ":
+            lines.append(f"Εξεταστής: {r[0]}")
+        elif r:
+            lines.append("• " + " – ".join(r))
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- main
@@ -196,6 +228,9 @@ def main() -> int:
     state = {"seen": [], "initialized": False, "fail_count": 0}
     if STATE_FILE.exists():
         state.update(json.loads(STATE_FILE.read_text(encoding="utf-8")))
+    state.setdefault("version", 1)
+    if state["version"] < 2:          # αλλαγή μορφής: ξεκινάμε από την αρχή
+        state.update({"seen": [], "initialized": False, "version": 2})
 
     try:
         with sync_playwright() as p:
@@ -204,14 +239,14 @@ def main() -> int:
             page.set_default_timeout(20000)
             try:
                 login(page)
-                open_free_cases(page)
-                cases = extract_cases(page)
+                cases, totals = [], {}
+                for cat in CATEGORIES:
+                    cs, tot = read_category(page, cat)
+                    cases += cs
+                    totals[cat] = tot
                 if os.environ.get("DEBUG") == "1":
-                    # Χωρίς περιεχόμενο (τα logs ενός public repo είναι δημόσια)
-                    print(f"[debug] url={page.url} title={page.title()!r}")
-                    print(f"[debug] πίνακες={page.locator('table').count()} "
-                          f"γραμμές={len(cases)} πεδία/γραμμή={[c.count('|') + 1 for c in cases[:20]]}")
-                cases_url = page.url
+                    print(f"[debug] totals={totals} διαβάστηκαν={len(cases)} "
+                          f"γραμμές/περιστατικό={[len(c['rows']) for c in cases]}")
             except Exception:
                 if os.environ.get("DEBUG") == "1":
                     dump_debug(page, "error")
@@ -221,38 +256,41 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001
         state["fail_count"] = state.get("fail_count", 0) + 1
         print(f"ΣΦΑΛΜΑ: {e}")
-        # Ειδοποίηση μόνο στην 3η συνεχόμενη αποτυχία (για να μην ενοχλεί σε προσωρινά προβλήματα)
-        if state["fail_count"] == 3:
+        if state["fail_count"] in (3, 50, 300):   # 15', ~4 ώρες, ~1 μέρα
             notify("⚠️ Πρόβλημα στην παρακολούθηση",
-                   f"3 συνεχόμενες αποτυχίες: {e}", tags="warning", priority="default")
+                   f"{state['fail_count']} συνεχόμενες αποτυχίες: {e}", tags="warning", priority="default")
         STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
         return 1
 
+    if state.get("fail_count", 0) >= 3:
+        notify("✅ Η παρακολούθηση λειτουργεί ξανά", "Όλα κανονικά.", tags="white_check_mark",
+               priority="default")
     state["fail_count"] = 0
-    print(f"Βρέθηκαν {len(cases)} ελεύθερα περιστατικά")
+    print(f"Βρέθηκαν {len(cases)} περιστατικά ({totals})")
 
     seen = set(state["seen"])
-    current = {h(c): c for c in cases}
-    new = [txt for k, txt in current.items() if k not in seen]
+    key = lambda c: f"{c['category']}:{c['code']}"
+    new = [c for c in cases if key(c) not in seen]
+    list_url = f"{BASE}/foitites/web_istorika.php?case={CATEGORIES[0]}"
 
     if not state["initialized"]:
-        notify("✅ Η παρακολούθηση ξεκίνησε",
-               f"Αυτή τη στιγμή υπάρχουν {len(cases)} ελεύθερα περιστατικά. "
-               "Θα ειδοποιηθείς για κάθε καινούριο.",
-               tags="white_check_mark", priority="default", click=cases_url)
+        body = f"Αυτή τη στιγμή υπάρχουν {len(cases)} ελεύθερα περιστατικά."
+        if NOTIFY_DETAILS and cases:
+            body += "\n\n" + "\n\n".join(format_case(c) for c in cases[:5])
+        notify("✅ Η παρακολούθηση ξεκίνησε", body, tags="white_check_mark",
+               priority="default", click=list_url)
         state["initialized"] = True
-    elif new:
-        if NOTIFY_DETAILS:
-            body = "\n\n".join(new[:8]) + (f"\n\n…και άλλα {len(new) - 8}" if len(new) > 8 else "")
-        else:
-            body = "Άνοιξε τη Μηχανογράφηση → Επιλογή περιστατικών → Ελεύθερα."
-        title = ("🦷 Νέο ελεύθερο περιστατικό" if len(new) == 1
-                 else f"🦷 {len(new)} νέα ελεύθερα περιστατικά")
-        notify(title, body, click=cases_url)
+    else:
+        for c in new[:5]:
+            body = (format_case(c) if NOTIFY_DETAILS
+                    else "Άνοιξε τη Μηχανογράφηση → Επιλογή περιστατικών → Ελεύθερα.")
+            notify(f"🦷 Νέο ελεύθερο περιστατικό {c['code']}", body, click=c.get("url") or list_url)
+        if len(new) > 5:
+            notify(f"🦷 …και άλλα {len(new) - 5} νέα περιστατικά", "Δες τη σελίδα.", click=list_url)
 
-    # Κρατάμε μόνο hashes (όχι στοιχεία ασθενών). Κρατάμε και τα παλιά για
-    # να μη ξαναειδοποιήσει αν ένα περιστατικό εξαφανιστεί και ξαναεμφανιστεί.
-    state["seen"] = sorted(seen | set(current))[-5000:]
+    state["seen"] = list(dict.fromkeys(state["seen"] + [key(c) for c in cases]))[-3000:]
+    # μία εγγραφή την ημέρα: δείχνει ότι τρέχει & κρατά το repo "ενεργό" για το GitHub
+    state["last_ok_day"] = time.strftime("%Y-%m-%d")
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
     return 0
 
